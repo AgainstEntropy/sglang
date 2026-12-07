@@ -509,10 +509,12 @@ def grouped_w4a8_linear(
             )
             block_n = 128 if exact_bf16_dot else 64
             stages = 3
-            if cap == (9, 0):
-                # H200: wider expert output tiles reuse each quantized row block;
-                # INT32 dots and the epilogue are unchanged (bit-identical output).
-                block_n, stages = 128, (2 if padded_k >= 4096 else 3)
+            if cap >= (8, 0) and not sm103:
+                # Wider expert output tiles reuse each quantized row block across
+                # more weights; INT32 dots and the epilogue are unchanged (bit-exact).
+                # Cap stages=2 on SM8x/SM12x (99 KiB shared memory) and large K.
+                block_n = 128
+                stages = 2 if (padded_k >= 4096 or cap[0] in (8, 12)) else 3
             col_tiles = triton.cdiv(n, block_n)
             grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
             grouped_matmul[grid](

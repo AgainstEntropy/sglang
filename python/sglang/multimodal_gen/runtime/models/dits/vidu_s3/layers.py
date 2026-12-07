@@ -277,19 +277,16 @@ class W4A8Linear(nn.Module):
         if not self.weight.is_cuda or torch.version.hip is not None:
             return None
         cap = torch.cuda.get_device_capability(self.weight.device)
-        if cap < (9, 0):
+        if cap < (8, 0):
             return None
         key = (_weight_cache_key(self.weight), _weight_cache_key(self.group_scale))
         if self._unpacked_key != key:
             from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight
 
-            # SM103 uses BF16-TC; SM90/SM100 use native INT8 Tensor Cores (torch._int_mm).
+            # SM103 uses BF16-TC; SM8x/SM90/SM100/SM12x use native INT8 Tensor Cores (torch._int_mm).
             target_dtype = torch.bfloat16 if cap == (10, 3) else torch.int8
-            padded_k = self.weight.shape[-1] * 2
             extra_bytes = (
-                self.weight.shape[0]
-                * padded_k
-                * (2 if target_dtype == torch.bfloat16 else 1)
+                self.weight.numel() * 2 * (2 if target_dtype == torch.bfloat16 else 1)
             )
             if _can_cache_derived_weight(self.weight, extra_bytes):
                 self._unpacked_weight = unpack_w4a8_weight(
@@ -308,6 +305,7 @@ class W4A8Linear(nn.Module):
                 raise ValueError(
                     f"Expected {self.slices * self.in_features} input channels, got {x.shape[-1]}"
                 )
+            unpacked = self._get_unpacked_weight()
             out = None
             for i, part in enumerate(x.split(self.in_features, dim=-1)):
                 partial = w4a8_linear(
@@ -316,6 +314,7 @@ class W4A8Linear(nn.Module):
                     self.group_scale[i],
                     self.channel_scale[i],
                     self.inv_smooth[i],
+                    unpacked_weight=None if unpacked is None else unpacked[i],
                 ).float()
                 out = partial if out is None else out.add_(partial)
             out = out.to(x.dtype)
@@ -402,6 +401,7 @@ class GroupedW4A8Linear(nn.Module):
         from sglang.kernels.ops.moe.vidu_s3_moe import grouped_w4a8_linear
 
         if self.slices > 1:
+            unpacked = self._get_unpacked_weight()
             out = None
             for i, part in enumerate(x.split(self.in_features, dim=-1)):
                 partial = grouped_w4a8_linear(
@@ -412,6 +412,7 @@ class GroupedW4A8Linear(nn.Module):
                     self.inv_smooth[i],
                     routing,
                     gather=gather,
+                    unpacked_weight=None if unpacked is None else unpacked[i],
                 ).float()
                 out = partial if out is None else out.add_(partial)
             return out.to(x.dtype)

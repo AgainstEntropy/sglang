@@ -430,3 +430,101 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("slices", [2, 4])
+def test_multi_slice_w4a8_and_grouped_unpacked_match_packed_bits(slices):
+    """Multi-slice row-parallel W4A8/MoE layers (1/2-GPU Pro) match packed bits."""
+    from sglang.kernels.ops.moe.vidu_s3_moe import dispatch
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
+        GroupedW4A8Linear,
+        W4A8Linear,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(17 + slices)
+    m, in_features, out_features, experts = 32, 128, 64, 3
+
+    linear = W4A8Linear(
+        in_features, out_features, bias=True, dtype=torch.bfloat16, slices=slices
+    ).cuda()
+    linear.weight.copy_(
+        torch.randint(
+            0, 256, linear.weight.shape, device="cuda", dtype=torch.uint8, generator=gen
+        )
+    )
+    linear.group_scale.copy_(
+        torch.randint(
+            1,
+            9,
+            linear.group_scale.shape,
+            device="cuda",
+            dtype=torch.uint8,
+            generator=gen,
+        )
+    )
+    linear.channel_scale.copy_(
+        torch.rand(linear.channel_scale.shape, device="cuda", generator=gen) / 64
+    )
+    linear.inv_smooth.copy_(
+        torch.rand(linear.inv_smooth.shape, device="cuda", generator=gen) + 0.5
+    )
+    linear.bias.data.copy_(
+        torch.randn(out_features, device="cuda", generator=gen).bfloat16()
+    )
+
+    x = torch.randn(m, slices * in_features, device="cuda", generator=gen).bfloat16()
+    orig_get = linear._get_unpacked_weight
+    linear._get_unpacked_weight = lambda: None
+    packed_out = linear(x)
+    linear._get_unpacked_weight = orig_get
+    unpacked_out = linear(x)
+    assert unpacked_out.dtype == torch.bfloat16
+    assert torch.equal(unpacked_out, packed_out)
+    if linear._unpacked_weight is not None:
+        assert linear._unpacked_weight.shape == (slices, out_features, in_features)
+
+    moe = GroupedW4A8Linear(experts, in_features, out_features, slices=slices).cuda()
+    moe.weight.copy_(
+        torch.randint(
+            0, 256, moe.weight.shape, device="cuda", dtype=torch.uint8, generator=gen
+        )
+    )
+    moe.group_scale.copy_(
+        torch.randint(
+            1,
+            9,
+            moe.group_scale.shape,
+            device="cuda",
+            dtype=torch.uint8,
+            generator=gen,
+        )
+    )
+    moe.channel_scale.copy_(
+        torch.rand(moe.channel_scale.shape, device="cuda", generator=gen) / 64
+    )
+    moe.inv_smooth.copy_(
+        torch.rand(moe.inv_smooth.shape, device="cuda", generator=gen) + 0.5
+    )
+    ids = torch.stack(
+        [
+            torch.arange(m, device="cuda") % experts,
+            (torch.arange(m, device="cuda") + 1) % experts,
+        ],
+        dim=1,
+    )
+    routing = dispatch(ids, experts)
+    orig_moe_get = moe._get_unpacked_weight
+    moe._get_unpacked_weight = lambda: None
+    packed_moe_out = moe(x, routing, gather=True)
+    moe._get_unpacked_weight = orig_moe_get
+    unpacked_moe_out = moe(x, routing, gather=True)
+    assert unpacked_moe_out.dtype == torch.bfloat16
+    assert torch.equal(unpacked_moe_out, packed_moe_out)
+    if moe._unpacked_weight is not None:
+        assert moe._unpacked_weight.shape == (
+            slices,
+            experts,
+            out_features,
+            in_features,
+        )

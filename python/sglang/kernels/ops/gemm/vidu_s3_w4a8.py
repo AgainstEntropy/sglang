@@ -82,13 +82,15 @@ INT32_DOT_K_LIMIT = 1 << 17
 
 
 @triton.jit
-def expand_w4a8(nibble, scale, SINGLE_K_TILE: tl.constexpr):
+def expand_w4a8(nibble, scale):
+    """Expand sign-magnitude 4-bit nibble * uint8 group scale to INT8 without i1 predicates.
+
+    Using a byte-representable sign avoids Triton moving an i1 predicate through
+    shared memory (which fails ttg.local_alloc across single-K and wide packed tiles
+    on SM8x/SM90/SM12x).
+    """
     magnitude = (nibble & 7) * scale
-    if SINGLE_K_TILE:
-        # A single K tile can make Triton move the sign predicate through
-        # shared memory. Use a byte-representable sign for that layout.
-        return (magnitude * (1 - 2 * (nibble >> 3))).to(tl.int8)
-    return tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
+    return (magnitude * (1 - 2 * (nibble >> 3))).to(tl.int8)
 
 
 @triton.jit
@@ -120,7 +122,7 @@ def load_w4a8_tile(
     scale = tl.load(
         GROUP_SCALE + n.to(tl.int64) * (PADDED_K // 16) + k // 16, n < N, other=0
     ).to(tl.int32)
-    b = expand_w4a8(nibble, scale, PADDED_K == BLOCK_K)
+    b = expand_w4a8(nibble, scale)
     if STORAGE_ORDER:
         return b.T
     else:
@@ -361,10 +363,11 @@ def packed_matmul_into(
     q_i8 = quantized.to(torch.int8) if quantized.dtype != torch.int8 else quantized
     block_m, block_n, stages = 16, 64, 3
     exact_bf16_dot = False
-    if m >= 128 and n >= 1024 and cap in ((9, 0), (10, 3)):
-        # Reuse each unpacked K128 weight tile across more video tokens. On H200
-        # the 16x64 fallback is about 30x slower at video shapes; INT32 dots and
-        # the epilogue are unchanged, so outputs are bit-identical.
+    if m >= 128 and n >= 1024 and cap >= (8, 0):
+        # Reuse each unpacked K128 weight tile across more video tokens. The
+        # 16x64 fallback is 10-30x slower at video shapes; INT32 dots and the
+        # epilogue are unchanged, so outputs are bit-identical. stages=2 fits
+        # within the 99 KiB shared-memory limit on SM8x/SM12x.
         block_m, block_n, stages = 64, 128, 2
         exact_bf16_dot = cap == (10, 3) and padded_k < INT32_DOT_K_LIMIT
     packed_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
