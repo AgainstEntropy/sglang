@@ -9,9 +9,12 @@ integer of magnitude at most ``group_size * 127 * 127``. For groups of up to
 1024 lanes that stays below 2**24, so the FP32 dot equals the INT32 dot exactly.
 The per-group scaling is unchanged, so both paths produce the same bits.
 
-On SM12x the weight scales are stored group-major (``prepare_int8_weights``)
-and activations are quantized with group-major scales, so each K group reads
-two contiguous scale vectors instead of one strided element per row and column.
+On SM8x (RTX 4090 / L40S / A100) and SM12x (RTX 5090 / RTX PRO 6000) the weight
+scales are stored group-major (``prepare_int8_weights``) and activations are
+quantized with group-major scales, so each K group reads two contiguous scale
+vectors instead of one strided element per row and column. SM12x loads tiles via
+TMA, while SM8x uses coalesced pointer loads with the same L2 band swizzle and
+fused ``FC1 + SwiGLU + quantize`` path.
 """
 
 import torch
@@ -34,9 +37,12 @@ def exact_bf16_supported(device: torch.device) -> bool:
 
 
 def scales_by_group_supported(device: torch.device) -> bool:
-    """SM12x reads group-major scales in grouped_matmul_by_group."""
+    """SM8x (4090/A100) and SM12x (5090/RTX PRO 6000) use group-major scales."""
     device = torch.device(device)
-    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] in (
+        8,
+        12,
+    )
 
 
 @triton.jit
@@ -200,12 +206,14 @@ def grouped_matmul_by_group(
     BLOCK_N: tl.constexpr,
     GROUP_M: tl.constexpr,
     STAGES: tl.constexpr,
+    USE_TMA: tl.constexpr = True,
 ):
-    """grouped_matmul with TMA loads and group-major activation scales.
+    """grouped_matmul with group-major activation scales (TMA on SM12x, pointer loads on SM8x).
 
     Tiles run in GROUP_M-row bands so neighbouring programs share weight tiles
     in L2. The integer dots and the per-group FMA order are unchanged.
     """
+    K: tl.constexpr = GROUPS * GROUP_SIZE
     pid = tl.program_id(0)
     num_m = tl.cdiv(M, BLOCK_M)
     band = GROUP_M * tl.cdiv(N, BLOCK_N)
@@ -215,10 +223,24 @@ def grouped_matmul_by_group(
     pid_n = pid % band // band_m
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    lanes = tl.arange(0, GROUP_SIZE)
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for group in tl.range(0, GROUPS, num_stages=STAGES):
-        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
-        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        if USE_TMA:
+            a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
+            b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        else:
+            k = group * GROUP_SIZE + lanes
+            a = tl.load(
+                a_desc + rows[:, None].to(tl.int64) * K + k[None, :],
+                rows[:, None] < M,
+                other=0,
+            )
+            b = tl.load(
+                w_desc + columns[:, None].to(tl.int64) * K + k[None, :],
+                columns[:, None] < N,
+                other=0,
+            )
         dot = tl.dot(a, b.T, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + group * M + rows, rows < M, other=0)
         weight_scale = tl.load(
@@ -252,6 +274,7 @@ def swiglu_fc1_quantize(
     BLOCK_M: tl.constexpr,
     GROUP_M: tl.constexpr,
     STAGES: tl.constexpr,
+    USE_TMA: tl.constexpr = True,
 ):
     """FC1, SwiGLU and the FC2 activation quantization in one pass.
 
@@ -262,6 +285,7 @@ def swiglu_fc1_quantize(
     """
     OUT_GROUP: tl.constexpr = 64
     BLOCK_N: tl.constexpr = 2 * OUT_GROUP
+    K: tl.constexpr = GROUPS * GROUP_SIZE
     pid = tl.program_id(0)
     num_m = tl.cdiv(M, BLOCK_M)
     band = GROUP_M * (FFN // OUT_GROUP)
@@ -271,10 +295,22 @@ def swiglu_fc1_quantize(
     pid_n = pid % band // band_m
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     weight_rows = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    lanes = tl.arange(0, GROUP_SIZE)
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for group in tl.range(0, GROUPS, num_stages=STAGES):
-        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
-        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        if USE_TMA:
+            a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
+            b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        else:
+            k = group * GROUP_SIZE + lanes
+            a = tl.load(
+                a_desc + rows[:, None].to(tl.int64) * K + k[None, :],
+                rows[:, None] < M,
+                other=0,
+            )
+            b = tl.load(
+                w_desc + weight_rows[:, None].to(tl.int64) * K + k[None, :],
+            )
         dot = tl.dot(a, b.T, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + group * M + rows, rows < M, other=0)
         weight_scale = tl.load(
@@ -469,23 +505,35 @@ def bf16_integer_matmul(quantized, scales, weight, weight_scale, output):
     )
 
 
-def by_group_matmul(quantized, scales, weight, weight_scale, output):
-    """int8_matmul for group-major activation scales, on SM12x."""
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
+def by_group_matmul(
+    quantized, scales, weight, weight_scale, output, *, use_tma: bool | None = None
+):
+    """int8_matmul for group-major activation scales (TMA on SM12x, pointer loads on SM8x)."""
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
-    if group_size == 128:
-        block_m, block_n, warps, group_m = 128, 128, 8, 16
+    if use_tma is None:
+        use_tma = torch.cuda.get_device_capability(quantized.device)[0] >= 9
+    if use_tma:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+
+        if group_size == 128:
+            block_m, block_n, warps, group_m = 128, 128, 8, 16
+        else:
+            block_m, block_n, warps, group_m = 128, 64, 4, 4
+        a_arg = TensorDescriptor.from_tensor(quantized, [block_m, group_size])
+        w_arg = TensorDescriptor.from_tensor(weight, [block_n, group_size])
     else:
-        block_m, block_n, warps, group_m = 128, 64, 4, 4
-    a_desc = TensorDescriptor.from_tensor(quantized, [block_m, group_size])
-    w_desc = TensorDescriptor.from_tensor(weight, [block_n, group_size])
+        # Keep SMEM comfortably inside SM89's 99 KiB limit (72 KiB for g128, 36 KiB for g64).
+        if group_size == 128:
+            block_m, block_n, warps, group_m = 64, 128, 4, 8
+        else:
+            block_m, block_n, warps, group_m = 128, 64, 4, 4
+        a_arg, w_arg = quantized, weight
     grouped_matmul_by_group[(triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)](
-        a_desc,
+        a_arg,
         scales,
-        w_desc,
+        w_arg,
         weight_scale,
         output,
         m,
@@ -498,6 +546,7 @@ def by_group_matmul(quantized, scales, weight, weight_scale, output):
         block_n,
         group_m,
         3,
+        USE_TMA=use_tma,
         num_warps=warps,
         enable_fp_fusion=False,
     )
@@ -523,15 +572,17 @@ def interleave_gate_up(packed: Tensor, block: int = 64) -> Tensor:
 
 
 def int8_swiglu_quantize(
-    x: Tensor, weight: Tensor, weight_scale: Tensor
+    x: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    *,
+    use_tma: bool | None = None,
 ) -> tuple[Tensor, Tensor]:
     """FC1 + SwiGLU, quantized for FC2: INT8 [M, F] and group-major [M, F / 64] scales.
 
     ``weight`` and ``weight_scale`` hold FC1 rows in ``interleave_gate_up`` order.
     Equals quantize_rows(swiglu(int8_linear(x, fc1)), 64) bit for bit.
     """
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
     k = x.shape[-1]
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
@@ -539,15 +590,26 @@ def int8_swiglu_quantize(
     group_size = k // groups
     quantized = torch.empty((m, ffn), device=x.device, dtype=torch.int8)
     scales = torch.empty((ffn // 64, m), device=x.device, dtype=torch.float32).T
+    if not m:
+        return quantized, scales
+    if use_tma is None:
+        use_tma = torch.cuda.get_device_capability(x.device)[0] >= 9
     with torch.cuda.device(x.device):
         act, act_scales = quantize_rows(flat, group_size, scales_by_group=True)
-        block_m = 128
-        a_desc = TensorDescriptor.from_tensor(act, [block_m, group_size])
-        w_desc = TensorDescriptor.from_tensor(weight, [128, group_size])
+        if use_tma:
+            from triton.tools.tensor_descriptor import TensorDescriptor
+
+            block_m, warps = 128, 8
+            a_arg = TensorDescriptor.from_tensor(act, [block_m, group_size])
+            w_arg = TensorDescriptor.from_tensor(weight, [128, group_size])
+        else:
+            # 64x128 x 3 stages = 72 KiB SMEM (fits inside SM89's 99 KiB budget).
+            block_m, warps = 64, 4
+            a_arg, w_arg = act, weight
         swiglu_fc1_quantize[(triton.cdiv(m, block_m) * (ffn // 64),)](
-            a_desc,
+            a_arg,
             act_scales,
-            w_desc,
+            w_arg,
             weight_scale,
             quantized,
             scales,
@@ -560,7 +622,8 @@ def int8_swiglu_quantize(
             block_m,
             8,
             3,
-            num_warps=8,
+            USE_TMA=use_tma,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
     return quantized, scales
@@ -572,12 +635,17 @@ def int8_linear_quantized(
     weight: Tensor,
     weight_scale: Tensor,
     dtype: torch.dtype,
+    *,
+    use_tma: bool | None = None,
 ) -> Tensor:
     """int8_linear on activations already quantized by int8_swiglu_quantize."""
     m = quantized.shape[0]
     output = torch.empty((m, weight.shape[0]), device=quantized.device, dtype=dtype)
-    with torch.cuda.device(quantized.device):
-        by_group_matmul(quantized, scales, weight, weight_scale, output)
+    if m:
+        with torch.cuda.device(quantized.device):
+            by_group_matmul(
+                quantized, scales, weight, weight_scale, output, use_tma=use_tma
+            )
     return output
 
 
@@ -719,6 +787,7 @@ def fused_swiglu_quantize_groups(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     OUT_BF16: tl.constexpr,
+    SCALES_BY_GROUP: tl.constexpr = False,
 ):
     """Fused ``(F.silu(gate.float()) * up.float()).to(bf16)`` + groupwise INT8 quantize."""
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -742,11 +811,18 @@ def fused_swiglu_quantize_groups(
         tl.store(QUANTIZED + out_offsets, quantized_i8.to(tl.bfloat16), valid)
     else:
         tl.store(QUANTIZED + out_offsets, quantized_i8, valid)
-    tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+    if SCALES_BY_GROUP:
+        tl.store(SCALES + group * M + rows, scale, rows < M)
+    else:
+        tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
 
 
 def swiglu_quantize_rows(
-    flat: Tensor, group_size: int, dtype: torch.dtype = torch.int8
+    flat: Tensor,
+    group_size: int,
+    dtype: torch.dtype = torch.int8,
+    *,
+    scales_by_group: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Fused SwiGLU(BF16) + groupwise INT8 quantize, stored as ``dtype`` (INT8 or BF16)."""
     m, two_k = flat.shape
@@ -754,7 +830,10 @@ def swiglu_quantize_rows(
     groups = k // group_size
     out_bf16 = dtype == torch.bfloat16
     quantized = torch.empty((m, k), device=flat.device, dtype=dtype)
-    scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
+    if scales_by_group:
+        scales = torch.empty((groups, m), device=flat.device, dtype=torch.float32).T
+    else:
+        scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
     if m:
         block_k = max(32, triton.next_power_of_2(group_size))
         fused_swiglu_quantize_groups[(triton.cdiv(m, 16), groups)](
@@ -768,6 +847,7 @@ def swiglu_quantize_rows(
             16,
             block_k,
             out_bf16,
+            SCALES_BY_GROUP=scales_by_group,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -797,9 +877,24 @@ def int8_swiglu_linear(
     target_dtype = out_dtype or fc1_out.dtype
     output = torch.empty((m, n), device=fc1_out.device, dtype=target_dtype)
     if m:
-        out_bf16 = weight.dtype == torch.bfloat16
-        q_dtype = torch.bfloat16 if out_bf16 else torch.int8
         with torch.cuda.device(fc1_out.device):
+            if (
+                weight.dtype == torch.int8
+                and scales_by_group_supported(fc1_out.device)
+                and min(m, n) >= 128
+                and group_size in (64, 128)
+                and k % 16 == 0
+                and weight.data_ptr() % 16 == 0
+                and not torch.compiler.is_compiling()
+            ):
+                quantized, scales = swiglu_quantize_rows(
+                    flat, group_size, torch.int8, scales_by_group=True
+                )
+                by_group_matmul(quantized, scales, weight, weight_scale, output)
+                return output.reshape(*fc1_out.shape[:-1], n)
+            weight_scale = weight_scale.contiguous()
+            out_bf16 = weight.dtype == torch.bfloat16
+            q_dtype = torch.bfloat16 if out_bf16 else torch.int8
             quantized, scales = swiglu_quantize_rows(flat, group_size, q_dtype)
             if out_bf16:
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)

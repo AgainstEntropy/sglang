@@ -107,9 +107,10 @@ def prepare_int8_weights(model: nn.Module, device: torch.device) -> None:
 
     On SM103 the weights' INT8 values are held in BF16, which represents
     -127..127 exactly; the BF16 kernel returns the same bits as the INT8 kernel
-    and costs one extra byte per weight. On SM12x the weight scales are stored
-    group-major, with the same values and shape, and each single-GPU gated MLP
-    fuses FC1, SwiGLU and FC2's activation quantization (``interleave_fc1``).
+    and costs one extra byte per weight. On SM8x and SM12x the weight scales are
+    stored group-major, with the same values and shape, and each single-GPU
+    gated MLP fuses FC1, SwiGLU and FC2's activation quantization
+    (``interleave_fc1``).
     """
     from sglang.kernels.ops.gemm.vidu_s3_int8 import (
         exact_bf16_supported,

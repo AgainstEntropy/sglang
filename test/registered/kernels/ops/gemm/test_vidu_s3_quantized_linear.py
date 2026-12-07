@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.vidu_s3_int8 import (
+    by_group_matmul,
     exact_bf16_supported,
     int8_linear,
     int8_linear_quantized,
@@ -210,7 +211,7 @@ class TestViduS3QuantizedLinear(CustomTestCase):
 
     @unittest.skipUnless(
         torch.cuda.is_available() and scales_by_group_supported(torch.device("cuda")),
-        "Group-major scales are used on SM12x",
+        "Group-major scales are used on SM8x and SM12x",
     )
     def test_w8a8_group_major_scales_match_row_major_bits(self):
         # FC1 (group 128) and FC2 (group 64) widths, partial M/N tiles, FP32
@@ -242,7 +243,7 @@ class TestViduS3QuantizedLinear(CustomTestCase):
 
     @unittest.skipUnless(
         torch.cuda.is_available() and scales_by_group_supported(torch.device("cuda")),
-        "The fused FC1 + SwiGLU path is used on SM12x",
+        "The fused FC1 + SwiGLU path is used on SM8x and SM12x",
     )
     def test_w8a8_fused_swiglu_matches_unfused_chain(self):
         # Partial M tiles, saturated rows, and gate values where SiLU
@@ -273,6 +274,68 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                     out = int8_linear_quantized(q, scales, w2, s2, x.dtype)
                     self.assertTrue(torch.equal(out, expected))
 
+    def test_w8a8_pointer_by_group_and_fused_swiglu_match_reference_bits(self):
+        # Exercise the SM8x (no-TMA) group-major GEMM and fused FC1+SwiGLU path
+        # on any CUDA GPU, including small/partial tiles and FP32 outputs.
+        cases = (
+            (1, 128, 256, 64, torch.bfloat16),
+            (300, 1000, 512, 128, torch.bfloat16),
+            (517, 384, 512, 64, torch.float32),
+        )
+        for m, n, k, group, dtype in cases:
+            with self.subTest(kind="matmul", m=m, n=n, k=k, group=group, dtype=dtype):
+                gen = torch.Generator().manual_seed(m + n + k)
+                w = torch.randint(-128, 128, (n, k), dtype=torch.int8, generator=gen)
+                w[:2] = 127
+                w[2:4] = -128
+                scales = torch.rand(n, k // group, generator=gen) / 64
+                x = torch.randn(m, k, generator=gen).to(dtype) * 4
+                w, scales, x = w.cuda(), scales.cuda(), x.cuda()
+                quantized, act_scales = quantize_rows(x, group)
+                expected = torch.empty(m, n, device="cuda", dtype=dtype)
+                int8_matmul(quantized, act_scales, w, scales, expected)
+                q_bg, s_bg = quantize_rows(x, group, scales_by_group=True)
+                for weight_scales in (scales, scales.T.contiguous().T):
+                    actual = torch.empty(m, n, device="cuda", dtype=dtype)
+                    by_group_matmul(
+                        q_bg, s_bg, w, weight_scales, actual, use_tma=False
+                    )
+                    self.assertEqual(actual.dtype, dtype)
+                    self.assertTrue(torch.equal(actual, expected))
+
+        for m, ffn in ((1, 128), (300, 640)):
+            with self.subTest(kind="swiglu", m=m, ffn=ffn):
+                gen = torch.Generator().manual_seed(100 + m)
+                k = 512
+                w1 = torch.randint(
+                    -128, 128, (2 * ffn, k), dtype=torch.int8, generator=gen
+                )
+                s1 = torch.rand(2 * ffn, k // 128, generator=gen) / 256
+                w2 = torch.randint(-128, 128, (k, ffn), dtype=torch.int8, generator=gen)
+                s2 = torch.rand(k, ffn // 64, generator=gen) / 64
+                x = torch.randn(m, k, generator=gen).bfloat16() * 4
+                x[:1] = 30
+                w1, s1, w2, s2, x = w1.cuda(), s1.cuda(), w2.cuda(), s2.cuda(), x.cuda()
+                gate, up = int8_linear(x, w1, s1).chunk(2, dim=-1)
+                hidden = (F.silu(gate.float()) * up.float()).bfloat16()
+                expected_q, expected_s = quantize_rows(hidden, 64)
+                expected = int8_linear(hidden, w2, s2)
+                w1i = interleave_gate_up(w1).contiguous()
+                s1i = interleave_gate_up(s1).contiguous()
+                for fc1_scales, fc2_scales in (
+                    (s1i, s2),
+                    (s1i.T.contiguous().T, s2.T.contiguous().T),
+                ):
+                    q, scales = int8_swiglu_quantize(
+                        x, w1i, fc1_scales, use_tma=False
+                    )
+                    self.assertTrue(torch.equal(q, expected_q))
+                    self.assertTrue(torch.equal(scales, expected_s))
+                    out = int8_linear_quantized(
+                        q, scales, w2, fc2_scales, x.dtype, use_tma=False
+                    )
+                    self.assertTrue(torch.equal(out, expected))
+
     def test_fused_swiglu_int8_linear_matches_reference_bits(self):
         gen = torch.Generator().manual_seed(17)
         weight_dtypes = [torch.int8]
@@ -288,19 +351,25 @@ class TestViduS3QuantizedLinear(CustomTestCase):
             )
             for w_dtype in weight_dtypes:
                 w_cur = w.to(w_dtype)
-                for out_dtype in (None, torch.float32):
-                    with self.subTest(
-                        m=m, n=n, k=k, w_dtype=w_dtype, out_dtype=out_dtype
-                    ):
-                        ref_in = (
-                            hidden.float() if out_dtype == torch.float32 else hidden
-                        )
-                        expected = int8_linear(ref_in, w_cur, scales)
-                        actual = int8_swiglu_linear(
-                            fc1_out, w_cur, scales, out_dtype=out_dtype
-                        )
-                        self.assertEqual(actual.dtype, expected.dtype)
-                        self.assertTrue(torch.equal(actual, expected))
+                for weight_scales in (scales, scales.T.contiguous().T):
+                    for out_dtype in (None, torch.float32):
+                        with self.subTest(
+                            m=m,
+                            n=n,
+                            k=k,
+                            w_dtype=w_dtype,
+                            contiguous_scales=weight_scales.is_contiguous(),
+                            out_dtype=out_dtype,
+                        ):
+                            ref_in = (
+                                hidden.float() if out_dtype == torch.float32 else hidden
+                            )
+                            expected = int8_linear(ref_in, w_cur, weight_scales)
+                            actual = int8_swiglu_linear(
+                                fc1_out, w_cur, weight_scales, out_dtype=out_dtype
+                            )
+                            self.assertEqual(actual.dtype, expected.dtype)
+                            self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":
